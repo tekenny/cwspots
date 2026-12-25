@@ -99,7 +99,7 @@ function spotMatchesFilters(data) {
 }
 
 function resolveKiwiUrl(d) {
-    if (kiwiMode === 'dynamic' && kiwiDirectory) {
+    if (kiwiMode === 'dynamic') {
         const s = nearestKiwi(d.spotter_lat, d.spotter_lon);
         return s ? s.url : '';
     }
@@ -368,6 +368,7 @@ function renderKiwis() {
 }
 
 let kiwiDirectory = null;
+let kiwiDirectoryError = null;
 
 function haversine(lat1, lon1, lat2, lon2) {
     const R    = 6371;
@@ -419,15 +420,21 @@ function toggleKiwiBrowse() {
 async function loadKiwiDirectory() {
     const list = document.getElementById('kiwi-browse-list');
     list.innerHTML = '<div class="kiwi-empty">Loading...</div>';
+    kiwiDirectoryError = null;
     try {
         const resp = await fetch('kiwi_stations.json', { cache: 'no-store' });
         if (!resp.ok) throw new Error(resp.status);
         const directory = await resp.json();
         if (!Array.isArray(directory)) throw new Error('invalid station list');
-        kiwiDirectory = directory.filter(isValidKiwi);
+        const stations = directory.filter(isValidKiwi);
+        if (stations.length === 0) throw new Error('station list is empty');
+        kiwiDirectory = stations;
         filterKiwiBrowse();
         rebuildRows();
     } catch (e) {
+        kiwiDirectory = null;
+        kiwiDirectoryError = e instanceof Error ? e.message : String(e);
+        console.warn('Failed to load KiwiSDR station list:', e);
         list.innerHTML = '<div class="kiwi-empty">Failed to load station list.</div>';
     }
 }
@@ -504,6 +511,16 @@ function selectKiwiFromDirectory(s) {
 }
 
 function promptKiwi() {
+    if (kiwiMode === 'dynamic') {
+        if (kiwiDirectoryError) {
+            alert(`Dynamic KiwiSDR unavailable: failed to load the station list (${kiwiDirectoryError}).`);
+        } else if (kiwiDirectory === null) {
+            alert('Dynamic KiwiSDR station list is still loading. Try again shortly.');
+        } else {
+            alert('No nearby KiwiSDR with location data is available for this spotter.');
+        }
+        return;
+    }
     alert('Add a KiwiSDR in the filter panel under "KiwiSDR Receivers"');
 }
 

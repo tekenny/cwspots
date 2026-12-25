@@ -3,11 +3,12 @@ import json
 import logging
 import os
 import time
+from typing import Awaitable, Callable
 from aiohttp import web
 import websockets
 from websockets.server import serve
 
-from rbn_client import RBNClient
+from rbn_client import RBNClient, RBN_HOST, RBN_PORT
 from dxcc import DXCCLookup
 from spots import Spot, SpotBuffer
 
@@ -19,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 # --- Config ---
 CALLSIGN   = os.environ.get("RBN_CALLSIGN", "YOURCALL")
+RBN_SOURCE = os.environ.get("RBN_SOURCE", "reversebeacon").strip().lower()
 HTTP_PORT  = int(os.environ.get("PORT", 8080))
 WS_PORT    = int(os.environ.get("WS_PORT", 8081))
 WEB_DIR    = os.path.join(os.path.dirname(__file__), "web")
@@ -34,6 +36,28 @@ clients: set[websockets.WebSocketServerProtocol] = set()
 pending_sends: dict[asyncio.Task, websockets.WebSocketServerProtocol] = {}
 pending_counts: dict[websockets.WebSocketServerProtocol, int] = {}
 last_spot_time: float | None = None
+
+
+def create_rbn_clients(
+    callsign: str,
+    on_spot: Callable[[Spot], Awaitable[None]],
+    source: str = RBN_SOURCE,
+) -> list[RBNClient]:
+    endpoints = {
+        "reversebeacon": (RBN_HOST, RBN_PORT),
+        "telegraphy": ("rbn.telegraphy.de", 7000),
+    }
+    if source == "both":
+        selected = list(endpoints.values())
+    elif source in endpoints:
+        selected = [endpoints[source]]
+    else:
+        choices = ", ".join((*endpoints, "both"))
+        raise ValueError(f"Invalid RBN_SOURCE {source!r}; choose one of: {choices}")
+    return [
+        RBNClient(callsign=callsign, on_spot=on_spot, host=host, port=port)
+        for host, port in selected
+    ]
 
 
 def enrich(spot: Spot) -> Spot:
@@ -215,6 +239,59 @@ async def index_handler(request):
     return web.FileResponse(os.path.join(WEB_DIR, "index.html"))
 
 
+async def ws_proxy_handler(request):
+    client = web.WebSocketResponse(max_msg_size=MAX_FILTER_BYTES)
+    await client.prepare(request)
+
+    try:
+        async with websockets.connect(
+            f"ws://127.0.0.1:{WS_PORT}",
+            max_size=MAX_FILTER_BYTES,
+            max_queue=16,
+        ) as upstream:
+            async def forward_to_upstream():
+                async for message in client:
+                    if message.type == web.WSMsgType.TEXT:
+                        await upstream.send(message.data)
+                    elif message.type == web.WSMsgType.BINARY:
+                        await upstream.send(message.data)
+                    elif message.type in (web.WSMsgType.CLOSE, web.WSMsgType.CLOSED):
+                        return
+                    elif message.type == web.WSMsgType.ERROR:
+                        raise client.exception() or RuntimeError("WebSocket client error")
+
+            async def forward_to_client():
+                async for message in upstream:
+                    if isinstance(message, str):
+                        await client.send_str(message)
+                    else:
+                        await client.send_bytes(message)
+
+            tasks = {
+                asyncio.create_task(forward_to_upstream()),
+                asyncio.create_task(forward_to_client()),
+            }
+            done, pending = await asyncio.wait(
+                tasks, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, websockets.ConnectionClosed):
+                    continue
+                if isinstance(result, BaseException) and not isinstance(
+                    result, asyncio.CancelledError
+                ):
+                    logger.warning(f"WebSocket proxy error: {result}")
+    except (OSError, websockets.WebSocketException) as e:
+        logger.warning(f"WebSocket proxy connection error: {e}")
+    finally:
+        if not client.closed:
+            await client.close()
+    return client
+
+
 async def health_handler(request):
     return web.json_response({
         "status": "ok",
@@ -232,6 +309,7 @@ async def main():
     # HTTP server for static files
     app = web.Application()
     app.router.add_get("/", index_handler)
+    app.router.add_get("/ws", ws_proxy_handler)
     app.router.add_get("/healthz", health_handler)
     app.router.add_static("/", WEB_DIR, show_index=False)
     runner = web.AppRunner(app)
@@ -248,9 +326,12 @@ async def main():
     logger.info(f"WebSocket server running on port {WS_PORT}")
 
     # RBN client
-    rbn = RBNClient(callsign=CALLSIGN, on_spot=on_spot)
+    rbn_clients = create_rbn_clients(CALLSIGN, on_spot)
     try:
-        await asyncio.gather(rbn.run(), ws_server.wait_closed())
+        await asyncio.gather(
+            *(client.run() for client in rbn_clients),
+            ws_server.wait_closed(),
+        )
     finally:
         ws_server.close()
         await ws_server.wait_closed()

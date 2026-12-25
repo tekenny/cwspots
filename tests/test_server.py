@@ -5,9 +5,62 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import websockets
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestServer
 
-from server import spot_matches, enrich, ws_handler
+from server import create_rbn_clients, spot_matches, enrich, ws_handler, ws_proxy_handler
 from conftest import make_spot
+
+
+class TestCreateRbnClients:
+    def test_defaults_to_existing_reverse_beacon_server(self):
+        from rbn_client import RBN_HOST, RBN_PORT
+
+        clients = create_rbn_clients("W1AW", AsyncMock())
+
+        assert [(client.host, client.port) for client in clients] == [(RBN_HOST, RBN_PORT)]
+
+    def test_selects_telegraphy_server(self):
+        clients = create_rbn_clients("W1AW", AsyncMock(), "telegraphy")
+
+        assert [(client.host, client.port) for client in clients] == [
+            ("rbn.telegraphy.de", 7000)
+        ]
+
+    def test_selects_both_servers(self):
+        from rbn_client import RBN_HOST, RBN_PORT
+
+        clients = create_rbn_clients("W1AW", AsyncMock(), "both")
+
+        assert [(client.host, client.port) for client in clients] == [
+            (RBN_HOST, RBN_PORT),
+            ("rbn.telegraphy.de", 7000),
+        ]
+
+    def test_rejects_unknown_source(self):
+        with pytest.raises(ValueError, match="Invalid RBN_SOURCE"):
+            create_rbn_clients("W1AW", AsyncMock(), "unknown")
+
+
+@pytest.mark.asyncio
+async def test_ws_proxy_forwards_messages(monkeypatch):
+    async def upstream_handler(upstream):
+        await upstream.send("ready")
+        await upstream.send(await upstream.recv())
+
+    async with websockets.serve(upstream_handler, "127.0.0.1", 0) as upstream_server:
+        monkeypatch.setattr(
+            "server.WS_PORT",
+            upstream_server.sockets[0].getsockname()[1],
+        )
+        app = web.Application()
+        app.router.add_get("/ws", ws_proxy_handler)
+        async with TestServer(app) as http_server:
+            async with ClientSession() as session:
+                async with session.ws_connect(f"{http_server.make_url('/ws')}") as client:
+                    assert (await client.receive()).data == "ready"
+                    await client.send_str("forwarded")
+                    assert (await client.receive()).data == "forwarded"
 
 
 # ---------------------------------------------------------------------------

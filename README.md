@@ -148,9 +148,15 @@ All configuration is via environment variables in `cwspots.service`:
 | Variable | Default | Description |
 |---|---|---|
 | `RBN_CALLSIGN` | *(required)* | Your callsign, used to log in to the RBN feed |
+| `RBN_SOURCE` | `reversebeacon` | Telnet source: `reversebeacon`, `telegraphy`, or `both` |
 | `PORT` | `8082` | aiohttp HTTP port |
 | `WS_PORT` | `8083` | WebSocket port |
 | `CTY_FILE` | `cty.dat` | Path to the DXCC prefix data file |
+
+Set `RBN_SOURCE=telegraphy` to connect to `rbn.telegraphy.de:7000`, or
+`RBN_SOURCE=both` to receive spots from both telnet feeds. When using both,
+overlapping spots may be received; the viewer deduplicates by DX station and
+band.
 
 The installed service uses loopback ports `8082` (HTTP) and `8083` (WebSocket).
 The standalone nginx configuration exposes the app on port `8090`; when using
